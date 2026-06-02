@@ -7,6 +7,26 @@ STATE_DIR="${STATE_DIR:-/var/lib/zerossl-ip-renewer}"
 SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
 SOURCE_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 
+set_ini_value() {
+  section="$1"
+  key="$2"
+  value="$3"
+  file="$4"
+  python3 - "$section" "$key" "$value" "$file" <<'PY'
+import configparser
+import sys
+
+section, key, value, path = sys.argv[1:5]
+parser = configparser.ConfigParser()
+parser.read(path)
+if not parser.has_section(section):
+    parser.add_section(section)
+parser.set(section, key, value)
+with open(path, "w", encoding="utf-8") as handle:
+    parser.write(handle)
+PY
+}
+
 install -d "$PREFIX" "$CONFIG_DIR" "$STATE_DIR"
 install -m 0755 "$SOURCE_DIR/src/zerossl_ip_renewer.py" "$PREFIX/zerossl-ip-renewer"
 
@@ -14,22 +34,28 @@ if [ ! -f "$CONFIG_DIR/config.ini" ]; then
   install -m 0600 "$SOURCE_DIR/config.example.ini" "$CONFIG_DIR/config.ini"
 
   if [ -n "${ZEROSSL_API_KEY:-}" ]; then
-    sed -i "s/^api_key =.*/api_key = ${ZEROSSL_API_KEY}/" "$CONFIG_DIR/config.ini"
+    set_ini_value zerossl api_key "$ZEROSSL_API_KEY" "$CONFIG_DIR/config.ini"
   fi
   if [ -n "${IP_ADDRESS:-}" ]; then
-    sed -i "s/^ip_address =.*/ip_address = ${IP_ADDRESS}/" "$CONFIG_DIR/config.ini"
+    set_ini_value certificate ip_address "$IP_ADDRESS" "$CONFIG_DIR/config.ini"
   fi
   if [ -n "${VALIDATION_MODE:-}" ]; then
-    sed -i "s/^mode =.*/mode = ${VALIDATION_MODE}/" "$CONFIG_DIR/config.ini"
+    set_ini_value validation mode "$VALIDATION_MODE" "$CONFIG_DIR/config.ini"
   fi
   if [ -n "${WEBROOT:-}" ]; then
-    sed -i "s|^webroot =.*|webroot = ${WEBROOT}|" "$CONFIG_DIR/config.ini"
+    set_ini_value validation webroot "$WEBROOT" "$CONFIG_DIR/config.ini"
   fi
   if [ -n "${OUTPUT_DIR:-}" ]; then
-    sed -i "s|^output_dir =.*|output_dir = ${OUTPUT_DIR}|" "$CONFIG_DIR/config.ini"
+    set_ini_value certificate output_dir "$OUTPUT_DIR" "$CONFIG_DIR/config.ini"
   fi
   if [ -n "${POST_ISSUE_COMMAND:-}" ]; then
-    sed -i "s|^post_issue_command =.*|post_issue_command = ${POST_ISSUE_COMMAND}|" "$CONFIG_DIR/config.ini"
+    set_ini_value deploy post_issue_command "$POST_ISSUE_COMMAND" "$CONFIG_DIR/config.ini"
+  fi
+  if [ -n "${BAOTA_ENABLED:-}" ]; then
+    set_ini_value baota enabled "$BAOTA_ENABLED" "$CONFIG_DIR/config.ini"
+  fi
+  if [ -n "${BAOTA_SITE:-}" ]; then
+    set_ini_value baota site_name "$BAOTA_SITE" "$CONFIG_DIR/config.ini"
   fi
 else
   echo "Keeping existing config: $CONFIG_DIR/config.ini"

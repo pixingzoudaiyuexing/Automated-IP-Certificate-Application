@@ -2,7 +2,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from src.zerossl_ip_renewer import extract_challenge, write_atomic
+from src.zerossl_ip_renewer import (
+    extract_challenge,
+    parse_nginx_root,
+    update_baota_ssl_block,
+    write_atomic,
+)
 
 
 class CoreTests(unittest.TestCase):
@@ -32,6 +37,36 @@ class CoreTests(unittest.TestCase):
             write_atomic(path, "hello", 0o600)
             self.assertEqual(path.read_text(), "hello\n")
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_parse_nginx_root(self):
+        conf = """
+server {
+    listen 80;
+    root /www/wwwroot/103.98.149.43;
+}
+"""
+        self.assertEqual(parse_nginx_root(conf), Path("/www/wwwroot/103.98.149.43"))
+
+    def test_update_baota_ssl_block_adds_listen_443(self):
+        conf = """server
+{
+    listen 80;
+    server_name 103.98.149.43;
+    root /www/wwwroot/103.98.149.43;
+    #SSL-START SSL相关配置，请勿删除或修改下一行带注释的404规则
+    #error_page 404/404.html;
+    #SSL-END
+}
+"""
+        updated = update_baota_ssl_block(
+            conf,
+            Path("/www/server/panel/vhost/ssl/103.98.149.43/fullchain.pem"),
+            Path("/www/server/panel/vhost/ssl/103.98.149.43/privkey.pem"),
+        )
+        self.assertIn("listen 443 ssl;", updated)
+        self.assertIn("ssl_certificate    /www/server/panel/vhost/ssl/103.98.149.43/fullchain.pem;", updated)
+        self.assertIn("ssl_certificate_key    /www/server/panel/vhost/ssl/103.98.149.43/privkey.pem;", updated)
+        self.assertIn("root /www/wwwroot/103.98.149.43;", updated)
 
 
 if __name__ == "__main__":

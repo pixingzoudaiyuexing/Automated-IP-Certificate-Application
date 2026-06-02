@@ -16,6 +16,7 @@ import http.server
 import ipaddress
 import json
 import os
+import re
 import shutil
 import socketserver
 import subprocess
@@ -82,6 +83,20 @@ def require_public_ip(value: str) -> str:
 
 
 @dataclass(frozen=True)
+class BaotaConfig:
+    enabled: bool
+    site_name: str
+    panel_root: Path
+    nginx_conf: Path
+    webroot: Path
+    cert_dir: Path
+    update_nginx_ssl: bool
+    write_info_json: bool
+    nginx_test_command: str
+    reload_command: str
+
+
+@dataclass(frozen=True)
 class AppConfig:
     api_key: str
     ip_address: str
@@ -99,6 +114,7 @@ class AppConfig:
     poll_interval_seconds: int
     post_issue_command: str
     cleanup_validation_file: bool
+    baota: Optional[BaotaConfig]
 
     @property
     def cert_path(self) -> Path:
@@ -143,6 +159,17 @@ def read_config(path: Path, args: argparse.Namespace) -> AppConfig:
                 "poll_interval_seconds": "15",
             },
             "deploy": {"post_issue_command": ""},
+            "baota": {
+                "enabled": "false",
+                "site_name": "",
+                "panel_root": "/www/server/panel",
+                "webroot": "auto",
+                "cert_dir": "auto",
+                "update_nginx_ssl": "true",
+                "write_info_json": "true",
+                "nginx_test_command": "/www/server/nginx/sbin/nginx -t",
+                "reload_command": "/etc/init.d/nginx reload",
+            },
         }
     )
     if path.exists():
@@ -166,7 +193,12 @@ def read_config(path: Path, args: argparse.Namespace) -> AppConfig:
         raise AppError("Missing certificate IP address. Use --ip or certificate.ip_address.")
     ip_address = require_public_ip(ip_address)
 
+    baota_enabled = bool(args.baota) or parse_bool(cfg("baota", "enabled"), False)
+    baota_config = build_baota_config(parser, args, ip_address) if baota_enabled else None
+
     validation_mode = (args.validation_mode or cfg("validation", "mode")).strip().lower()
+    if baota_config:
+        validation_mode = "webroot"
     if validation_mode not in {"standalone", "webroot"}:
         raise AppError("validation.mode must be either 'standalone' or 'webroot'.")
 
@@ -174,6 +206,13 @@ def read_config(path: Path, args: argparse.Namespace) -> AppConfig:
     state_file = Path(args.state_file or cfg("certificate", "state_file")).expanduser()
     webroot_value = args.webroot or cfg("validation", "webroot")
     webroot = Path(webroot_value).expanduser() if webroot_value else None
+    if baota_config:
+        output_dir = baota_config.cert_dir
+        webroot = baota_config.webroot
+
+    post_issue_command = cfg("deploy", "post_issue_command").strip()
+    if baota_config and not post_issue_command:
+        post_issue_command = baota_config.reload_command
 
     return AppConfig(
         api_key=api_key,
@@ -190,10 +229,56 @@ def read_config(path: Path, args: argparse.Namespace) -> AppConfig:
         preflight_check=parse_bool(cfg("validation", "preflight_check"), True),
         issue_timeout_seconds=parse_int(cfg("runtime", "issue_timeout_seconds"), 900),
         poll_interval_seconds=parse_int(cfg("runtime", "poll_interval_seconds"), 15),
-        post_issue_command=cfg("deploy", "post_issue_command").strip(),
+        post_issue_command=post_issue_command,
         cleanup_validation_file=parse_bool(
             cfg("validation", "cleanup_validation_file"), True
         ),
+        baota=baota_config,
+    )
+
+
+def build_baota_config(
+    parser: configparser.ConfigParser, args: argparse.Namespace, ip_address: str
+) -> BaotaConfig:
+    def cfg(key: str) -> str:
+        return parser.get("baota", key, fallback="")
+
+    site_name = (args.baota_site or cfg("site_name") or ip_address).strip()
+    panel_root = Path(cfg("panel_root") or "/www/server/panel").expanduser()
+    nginx_conf = panel_root / "vhost" / "nginx" / f"{site_name}.conf"
+    if not nginx_conf.exists():
+        raise AppError(f"Baota site Nginx config not found: {nginx_conf}")
+
+    webroot_value = (cfg("webroot") or "auto").strip()
+    if webroot_value.lower() == "auto":
+        webroot = parse_nginx_root(nginx_conf.read_text(encoding="utf-8"))
+        if webroot is None:
+            raise AppError(f"Could not detect Baota webroot from {nginx_conf}")
+    else:
+        webroot = Path(webroot_value).expanduser()
+
+    cert_dir_value = (cfg("cert_dir") or "auto").strip()
+    if cert_dir_value.lower() == "auto":
+        ssl_root = panel_root / "vhost" / "ssl"
+        cert_root = panel_root / "vhost" / "cert"
+        if (ssl_root / site_name).exists() or ssl_root.exists():
+            cert_dir = ssl_root / site_name
+        else:
+            cert_dir = cert_root / site_name
+    else:
+        cert_dir = Path(cert_dir_value).expanduser()
+
+    return BaotaConfig(
+        enabled=True,
+        site_name=site_name,
+        panel_root=panel_root,
+        nginx_conf=nginx_conf,
+        webroot=webroot,
+        cert_dir=cert_dir,
+        update_nginx_ssl=parse_bool(cfg("update_nginx_ssl"), True),
+        write_info_json=parse_bool(cfg("write_info_json"), True),
+        nginx_test_command=cfg("nginx_test_command") or "/www/server/nginx/sbin/nginx -t",
+        reload_command=cfg("reload_command") or "/etc/init.d/nginx reload",
     )
 
 
@@ -526,6 +611,77 @@ def ensure_trailing_newline(content: str) -> str:
     return content if content.endswith("\n") else f"{content}\n"
 
 
+def parse_nginx_root(config_text: str) -> Optional[Path]:
+    for line in config_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("root "):
+            value = stripped[5:].split(";", 1)[0].strip().strip("'\"")
+            return Path(value)
+    return None
+
+
+def nginx_text_has_listen_443(config_text: str) -> bool:
+    for line in config_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("listen ") and re.search(r"(^|\s)443(\s|;)", stripped):
+            return True
+    return False
+
+
+def render_baota_ssl_block(
+    fullchain_path: Path, privkey_path: Path, include_listen_443: bool
+) -> str:
+    lines = [
+        "    #SSL-START SSL相关配置，请勿删除或修改下一行带注释的404规则",
+        "    #error_page 404/404.html;",
+    ]
+    if include_listen_443:
+        lines.append("    listen 443 ssl;")
+    lines.extend(
+        [
+            f"    ssl_certificate    {fullchain_path};",
+            f"    ssl_certificate_key    {privkey_path};",
+            "    ssl_protocols TLSv1.2 TLSv1.3;",
+            "    ssl_ciphers EECDH+CHACHA20:EECDH+AES128:RSA+AES128:EECDH+AES256:RSA+AES256:!MD5;",
+            "    ssl_prefer_server_ciphers on;",
+            "    ssl_session_cache shared:SSL:10m;",
+            "    ssl_session_timeout 10m;",
+            "    error_page 497  https://$host$request_uri;",
+            "    #SSL-END",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def update_baota_ssl_block(
+    config_text: str, fullchain_path: Path, privkey_path: Path
+) -> str:
+    start_marker = "#SSL-START"
+    end_marker = "#SSL-END"
+    start = config_text.find(start_marker)
+    end = config_text.find(end_marker)
+    if start == -1 or end == -1 or end < start:
+        raise AppError("Baota Nginx config does not contain #SSL-START/#SSL-END markers.")
+
+    line_start = config_text.rfind("\n", 0, start) + 1
+    line_end = config_text.find("\n", end)
+    if line_end == -1:
+        line_end = len(config_text)
+    else:
+        line_end += 1
+
+    outside_text = config_text[:line_start] + config_text[line_end:]
+    include_listen_443 = not nginx_text_has_listen_443(outside_text)
+    ssl_block = render_baota_ssl_block(
+        fullchain_path, privkey_path, include_listen_443
+    )
+    return config_text[:line_start] + ssl_block + "\n" + config_text[line_end:]
+
+
 def backup_existing(output_dir: Path, names: Iterable[str]) -> Optional[Path]:
     existing = [output_dir / name for name in names if (output_dir / name).exists()]
     if not existing:
@@ -536,6 +692,111 @@ def backup_existing(output_dir: Path, names: Iterable[str]) -> Optional[Path]:
     for path in existing:
         shutil.copy2(path, backup_dir / path.name)
     return backup_dir
+
+
+def parse_openssl_time(value: str) -> Optional[dt.datetime]:
+    try:
+        return dt.datetime.strptime(value.strip(), "%b %d %H:%M:%S %Y %Z")
+    except ValueError:
+        return None
+
+
+def extract_x509_name_field(line: str, field: str) -> str:
+    match = re.search(rf"(?:^|, )\s*{re.escape(field)}\s*=\s*([^,]+)", line)
+    return match.group(1).strip() if match else ""
+
+
+def build_baota_info_json(config: AppConfig) -> Dict[str, object]:
+    proc = run_command(
+        [
+            "openssl",
+            "x509",
+            "-in",
+            str(config.cert_path),
+            "-noout",
+            "-issuer",
+            "-subject",
+            "-startdate",
+            "-enddate",
+        ]
+    )
+    issuer = ""
+    issuer_o = ""
+    subject = config.ip_address
+    not_before = None
+    not_after = None
+    for line in proc.stdout.splitlines():
+        if line.startswith("issuer="):
+            issuer_line = line[len("issuer=") :]
+            issuer = extract_x509_name_field(issuer_line, "CN") or issuer_line.strip()
+            issuer_o = extract_x509_name_field(issuer_line, "O")
+        elif line.startswith("subject="):
+            subject_line = line[len("subject=") :]
+            subject = extract_x509_name_field(subject_line, "CN") or subject_line.strip()
+        elif line.startswith("notBefore="):
+            not_before = parse_openssl_time(line.split("=", 1)[1])
+        elif line.startswith("notAfter="):
+            not_after = parse_openssl_time(line.split("=", 1)[1])
+
+    today = dt.datetime.utcnow().date()
+    endtime = max((not_after.date() - today).days, 0) if not_after else 0
+    return {
+        "issuer": issuer or "ZeroSSL",
+        "issuer_O": issuer_o or "ZeroSSL",
+        "notAfter": not_after.date().isoformat() if not_after else "",
+        "notBefore": not_before.date().isoformat() if not_before else "",
+        "dns": [config.ip_address],
+        "subject": subject,
+        "endtime": endtime,
+    }
+
+
+def run_shell_checked(command: str, label: str) -> None:
+    proc = subprocess.run(
+        command,
+        shell=True,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or str(proc.returncode)
+        raise AppError(f"{label} failed: {detail}")
+
+
+def apply_baota_integration(config: AppConfig) -> None:
+    baota = config.baota
+    if not baota:
+        return
+    if baota.write_info_json:
+        info = build_baota_info_json(config)
+        info_path = baota.cert_dir / "info.json"
+        write_atomic(info_path, json.dumps(info, ensure_ascii=False), 0o644)
+        log(f"Wrote Baota SSL info: {info_path}")
+
+    if not baota.update_nginx_ssl:
+        return
+
+    original = baota.nginx_conf.read_text(encoding="utf-8")
+    updated = update_baota_ssl_block(original, config.fullchain_path, config.privkey_path)
+    if updated == original:
+        log("Baota Nginx SSL block already up to date")
+        return
+
+    timestamp = dt.datetime.utcnow().strftime("%Y%m%d%H%M%S")
+    backup_path = baota.nginx_conf.with_suffix(
+        baota.nginx_conf.suffix + f".zerossl-bak-{timestamp}"
+    )
+    shutil.copy2(baota.nginx_conf, backup_path)
+    mode = baota.nginx_conf.stat().st_mode & 0o777
+    try:
+        write_atomic(baota.nginx_conf, updated, mode)
+        run_shell_checked(baota.nginx_test_command, "Baota Nginx config test")
+    except Exception:
+        shutil.copy2(backup_path, baota.nginx_conf)
+        raise
+    log(f"Updated Baota Nginx SSL config: {baota.nginx_conf}")
+    log(f"Baota Nginx config backup: {backup_path}")
 
 
 def install_certificate_files(
@@ -674,6 +935,7 @@ def issue_certificate(config: AppConfig) -> None:
                 certificate_id,
                 issued,
             )
+            apply_baota_integration(config)
         verify_installed_certificate(config)
         run_post_issue_command(config)
         log("Certificate issue completed successfully")
@@ -735,6 +997,10 @@ def show_status(config: AppConfig) -> None:
     print(f"Output dir: {config.output_dir}")
     print(f"Fullchain: {config.fullchain_path}")
     print(f"Private key: {config.privkey_path}")
+    if config.baota:
+        print(f"Baota site: {config.baota.site_name}")
+        print(f"Baota webroot: {config.baota.webroot}")
+        print(f"Baota Nginx config: {config.baota.nginx_conf}")
     if config.state_file.exists():
         print(f"State file: {config.state_file}")
         print(config.state_file.read_text(encoding="utf-8").strip())
@@ -771,6 +1037,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-file", help="State JSON file path.")
     parser.add_argument("--mode", dest="validation_mode", choices=["standalone", "webroot"])
     parser.add_argument("--webroot", help="Webroot path for webroot validation mode.")
+    parser.add_argument(
+        "--baota",
+        action="store_true",
+        help="Enable Baota/BT Panel site integration.",
+    )
+    parser.add_argument("--baota-site", help="Baota site name. Defaults to --ip.")
 
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("issue", help="Always request and install a new certificate.")

@@ -211,6 +211,112 @@ post_issue_command = docker exec nginx nginx -s reload
 
 具体容器名按你的实际环境替换。
 
+## 给宝塔使用
+
+如果你已经在宝塔创建了站点，比如站点名是 `103.98.149.43`，程序可以自动完成这些事：
+
+- 自动读取宝塔站点根目录。
+- 把证书写入宝塔站点 SSL 目录。
+- 在宝塔 Nginx 站点配置的 `#SSL-START` / `#SSL-END` 区域写入证书配置。
+- 写入宝塔常见的 `info.json`，方便面板识别证书信息。
+- 先执行 Nginx 配置测试，测试失败会恢复原配置。
+- 签发成功后 reload 宝塔 Nginx。
+
+### 宝塔一键安装示例
+
+```bash
+git clone https://github.com/pixingzoudaiyuexing/Automated-IP-Certificate-Application.git
+cd Automated-IP-Certificate-Application
+
+ZEROSSL_API_KEY="你的 ZeroSSL API Key" \
+IP_ADDRESS="103.98.149.43" \
+BAOTA_ENABLED="true" \
+BAOTA_SITE="103.98.149.43" \
+sudo sh scripts/install.sh
+```
+
+### 已安装后启用宝塔模式
+
+编辑配置：
+
+```bash
+sudo nano /etc/zerossl-ip-renewer/config.ini
+```
+
+建议这样配置：
+
+```ini
+[certificate]
+ip_address = 103.98.149.43
+state_file = /var/lib/zerossl-ip-renewer/state.json
+validity_days = 90
+renew_before_days = 30
+key_size = 2048
+
+[validation]
+mode = webroot
+preflight_check = true
+cleanup_validation_file = true
+
+[baota]
+enabled = true
+site_name = 103.98.149.43
+panel_root = /www/server/panel
+webroot = auto
+cert_dir = auto
+update_nginx_ssl = true
+write_info_json = true
+nginx_test_command = /www/server/nginx/sbin/nginx -t
+reload_command = /etc/init.d/nginx reload
+```
+
+`webroot = auto` 会从下面的宝塔站点配置里读取 `root`：
+
+```text
+/www/server/panel/vhost/nginx/103.98.149.43.conf
+```
+
+`cert_dir = auto` 会优先写入：
+
+```text
+/www/server/panel/vhost/ssl/103.98.149.43/
+```
+
+生成的证书文件：
+
+```text
+/www/server/panel/vhost/ssl/103.98.149.43/fullchain.pem
+/www/server/panel/vhost/ssl/103.98.149.43/privkey.pem
+/www/server/panel/vhost/ssl/103.98.149.43/cert.pem
+/www/server/panel/vhost/ssl/103.98.149.43/chain.pem
+/www/server/panel/vhost/ssl/103.98.149.43/info.json
+```
+
+立即申请并写入宝塔：
+
+```bash
+sudo zerossl-ip-renewer --config /etc/zerossl-ip-renewer/config.ini renew --force
+```
+
+查看状态：
+
+```bash
+sudo zerossl-ip-renewer --config /etc/zerossl-ip-renewer/config.ini show
+```
+
+检查 Nginx：
+
+```bash
+sudo /www/server/nginx/sbin/nginx -t
+sudo /etc/init.d/nginx reload
+```
+
+后续自动续期仍然由 systemd timer 负责：
+
+```bash
+systemctl status zerossl-ip-renewer.timer
+```
+
 ## 命令
 
 ```bash
