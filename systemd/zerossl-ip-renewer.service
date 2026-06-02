@@ -1,0 +1,8 @@
+[Unit]
+Description=ZeroSSL IP certificate renewer
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/zerossl-ip-renewer --config /etc/zerossl-ip-renewer/config.ini renew

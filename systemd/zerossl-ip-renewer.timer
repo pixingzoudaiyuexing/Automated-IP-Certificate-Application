@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily ZeroSSL IP certificate renewal check
+
+[Timer]
+OnCalendar=*-*-* 03:17:00
+RandomizedDelaySec=1800
+Persistent=true
+Unit=zerossl-ip-renewer.service
+
+[Install]
+WantedBy=timers.target
